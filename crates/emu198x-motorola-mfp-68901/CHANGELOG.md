@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/emu198x/motorola-mfp-68901/compare/emu198x-motorola-mfp-68901-v0.1.1...emu198x-motorola-mfp-68901-v0.1.2) - 2026-12-29
+
+### Performance
+
+- run the 68901 through many clocks at once
+
 ## [0.1.1] - 2026-12-02
 
 ### Changed
