@@ -301,3 +301,82 @@ fn state_round_trips_through_serde() {
     let back: Mfp68901 = serde_json::from_str(&json).expect("serde round trip");
     assert_eq!(back.peek(reg::TCDR), mfp.peek(reg::TCDR));
 }
+
+/// A small repeatable source of test values.
+struct Lottery(u32);
+
+impl Lottery {
+    fn draw(&mut self, below: u32) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0 % below
+    }
+}
+
+#[test]
+fn many_clocks_in_one_step_match_single_clocks() {
+    let mut lottery = Lottery(0x1357_9BDF);
+    let mut one_by_one = Mfp68901::new();
+    let mut in_steps = Mfp68901::new();
+    let (mut longest, mut interrupts) = (0, 0);
+    for turn in 0..8_000 {
+        let register = [
+            reg::IERA,
+            reg::IERB,
+            reg::IMRA,
+            reg::IMRB,
+            reg::TACR,
+            reg::TBCR,
+            reg::TCDCR,
+            reg::TADR,
+            reg::TBDR,
+            reg::TCDR,
+            reg::TDDR,
+            reg::AER,
+            reg::UCR,
+            reg::RSR,
+            reg::TSR,
+            reg::UDR,
+            reg::IPRA,
+            reg::IPRB,
+            reg::ISRA,
+            reg::ISRB,
+        ][lottery.draw(20) as usize];
+        let value = lottery.draw(256) as u8;
+        let input = lottery.draw(2) != 0;
+        let clocks = lottery.draw(if turn % 2 == 0 { 40 } else { 30_000 });
+        for mfp in [&mut one_by_one, &mut in_steps] {
+            mfp.write(register, value);
+            mfp.set_timer_input(TimerId::B, input);
+            if turn % 50 == 0 {
+                mfp.receive(value);
+            }
+        }
+        let quiet = in_steps.quiet_clocks();
+        let irq = in_steps.irq();
+        for clock in 0..clocks {
+            one_by_one.tick();
+            if clock < quiet {
+                assert_eq!(one_by_one.irq(), irq, "turn {turn} clock {clock}");
+            }
+        }
+        in_steps.run(clocks);
+        assert_eq!(
+            format!("{in_steps:?}"),
+            format!("{one_by_one:?}"),
+            "turn {turn}"
+        );
+        if quiet != u32::MAX {
+            longest = longest.max(quiet);
+        }
+        interrupts += u32::from(irq != in_steps.irq());
+        for mfp in [&mut one_by_one, &mut in_steps] {
+            mfp.acknowledge();
+        }
+    }
+    assert!(
+        longest > 30_000 && interrupts > 100,
+        "{longest} {interrupts}"
+    );
+}

@@ -185,6 +185,31 @@ impl Timer {
         PRESCALE[usize::from(self.control & 7)]
     }
 
+    /// Clocks until the prescaler next lets one through to the counter.
+    fn clocks_to_count(&self) -> u32 {
+        // A new control value can leave the prescaler past its end.
+        u32::from(self.prescale().saturating_sub(self.prescale_count).max(1))
+    }
+
+    /// Clocks until the time-out, counting the one that brings it.
+    fn clocks_to_time_out(&self) -> u32 {
+        let counts = u32::from(self.counter.wrapping_sub(1));
+        self.clocks_to_count() + counts * u32::from(self.prescale())
+    }
+
+    /// Advance `clocks`, fewer than bring the time-out.
+    fn skip(&mut self, clocks: u32) {
+        let first = self.clocks_to_count();
+        if clocks < first {
+            self.prescale_count += clocks as u16;
+            return;
+        }
+        let prescale = u32::from(self.prescale());
+        let clocks = clocks - first;
+        self.prescale_count = (clocks % prescale) as u16;
+        self.counter = self.counter.wrapping_sub((1 + clocks / prescale) as u8);
+    }
+
     /// Count once; true on a time-out.
     fn count(&mut self) -> bool {
         if self.counter == 1 {
@@ -375,23 +400,89 @@ impl Mfp68901 {
 
     // ---- Clocking ----
 
+    /// Whether timer `index` counts MFP clocks: always in delay mode, and in
+    /// pulse-width mode while its input is active.
+    fn counts_clocks(&self, index: usize) -> bool {
+        let timer = &self.timers[index];
+        match timer.control & 0x0F {
+            1..=7 => true,
+            9..=15 => {
+                let active_bit = if index == 0 { 4 } else { 3 };
+                timer.input == (self.aer >> active_bit & 1 != 0)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether timer B's input can do anything: it is counting edges or timing
+    /// pulses.
+    #[must_use]
+    pub fn timer_b_uses_input(&self) -> bool {
+        self.timers[1].control & 0x08 != 0
+    }
+
+    /// How many clocks can pass before one could change the interrupt output,
+    /// if the host leaves the chip and its inputs alone. `u32::MAX` when no
+    /// timer can interrupt.
+    #[must_use]
+    pub fn quiet_clocks(&self) -> u32 {
+        // Timer D clocks the USART, whose own channels can then interrupt.
+        let usart = self.tsr & TSR_TE != 0 || self.rsr & RSR_RE != 0;
+        let unmasked = self.ier & self.imr;
+        let mut quiet = u32::MAX;
+        for (index, id) in [TimerId::A, TimerId::B, TimerId::C, TimerId::D]
+            .into_iter()
+            .enumerate()
+        {
+            let interrupts = unmasked >> id.channel() & 1 != 0 || (id == TimerId::D && usart);
+            if interrupts && self.counts_clocks(index) {
+                quiet = quiet.min(self.timers[index].clocks_to_time_out() - 1);
+            }
+        }
+        quiet
+    }
+
+    /// Advance `clocks` MFP clocks, exactly as that many calls to
+    /// [`Self::tick`] would.
+    pub fn run(&mut self, clocks: u32) {
+        // The timers meet only in the pending bits, which each can set but
+        // none can clear, so they can run one after another.
+        for (index, id) in [TimerId::A, TimerId::B, TimerId::C, TimerId::D]
+            .into_iter()
+            .enumerate()
+        {
+            if !self.counts_clocks(index) {
+                continue;
+            }
+            let mut left = clocks;
+            loop {
+                let timer = &mut self.timers[index];
+                let time_out = timer.clocks_to_time_out();
+                if left < time_out {
+                    timer.skip(left);
+                    break;
+                }
+                left -= time_out;
+                timer.skip(time_out - 1);
+                timer.prescale_count = 0;
+                let was_output = timer.output;
+                timer.count();
+                self.raise(id.channel());
+                if id == TimerId::D && !was_output {
+                    self.usart_clock();
+                }
+            }
+        }
+    }
+
     /// One MFP clock: the delay and pulse-width timers count their
     /// prescalers.
     pub fn tick(&mut self) {
         for index in 0..4 {
-            let timer = &mut self.timers[index];
-            let control = timer.control & 0x0F;
-            let counting = match control {
-                1..=7 => true,
-                9..=15 => {
-                    let active_bit = if index == 0 { 4 } else { 3 };
-                    timer.input == (self.aer >> active_bit & 1 != 0)
-                }
-                _ => false,
-            };
-            if !counting {
+            if !self.counts_clocks(index) {
                 continue;
             }
+            let timer = &mut self.timers[index];
             timer.prescale_count += 1;
             if timer.prescale_count >= timer.prescale() {
                 timer.prescale_count = 0;
@@ -628,6 +719,9 @@ impl Mfp68901 {
     }
 
     fn raise_gpip(&mut self, lines: u8) {
+        if lines == 0 {
+            return;
+        }
         for (line, &channel) in GPIP_CHANNEL.iter().enumerate() {
             if lines >> line & 1 != 0 {
                 self.raise(channel);
